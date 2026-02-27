@@ -1,0 +1,40 @@
+[package]
+name = "wakanda-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wakanda-core.workspace = true
+wakanda-docker.workspace = true
+wakanda-firecracker.workspace = true
+
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tonic.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+tokio-stream.workspace = true
+uuid.workspace = true
+anyhow.workspace = true
+futures-util.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+tokio-stream.workspace = true
+reqwest = { version = "0.12", features = ["json"] }
+tokio-tungstenite = { version = "0.26", features = ["connect"] }
+serde_json.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+tonic-build.workspace = true

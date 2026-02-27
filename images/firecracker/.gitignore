@@ -1,0 +1,6 @@
+# Downloaded binaries (Firecracker, kernel, jailer)
+deps/
+bin/
+
+# Built rootfs images
+rootfs.ext4

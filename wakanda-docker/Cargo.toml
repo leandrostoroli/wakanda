@@ -1,0 +1,18 @@
+[package]
+name = "wakanda-docker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wakanda-core.workspace = true
+
+bollard.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
+futures-util.workspace = true

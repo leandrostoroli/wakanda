@@ -1,0 +1,165 @@
+syntax = "proto3";
+
+package wakanda;
+
+import "google/protobuf/timestamp.proto";
+
+// ─── Sandbox Service ───────────────────────────────────────────────
+
+service SandboxService {
+  rpc CreateSession(CreateSessionRequest) returns (SessionResponse);
+  rpc DestroySession(DestroySessionRequest) returns (DestroySessionResponse);
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
+  rpc GetSession(GetSessionRequest) returns (SessionResponse);
+}
+
+// ─── Exec Service ──────────────────────────────────────────────────
+
+service ExecService {
+  // Unary: run a command and return the full result.
+  rpc RunCommand(RunCommandRequest) returns (ExecResponse);
+  // Server-streaming: run a command and stream output chunks.
+  rpc RunCommandStream(RunCommandRequest) returns (stream ExecEvent);
+  // Unary: install packages and return the full result.
+  rpc InstallPackages(InstallPackagesRequest) returns (ExecResponse);
+  // Server-streaming: install packages and stream output chunks.
+  rpc InstallPackagesStream(InstallPackagesRequest) returns (stream ExecEvent);
+}
+
+// ─── Sandbox Messages ──────────────────────────────────────────────
+
+message SandboxConfig {
+  string image = 1;
+  double cpu_limit = 2;
+  uint64 memory_limit = 3;
+  uint64 inactivity_timeout_secs = 4;
+  map<string, string> env = 5;
+  repeated BindMount bind_mounts = 6;
+  NetworkMode network_mode = 7;
+}
+
+message BindMount {
+  string host_path = 1;
+  string container_path = 2;
+  bool read_only = 3;
+}
+
+enum NetworkMode {
+  NETWORK_MODE_BRIDGE = 0;
+  NETWORK_MODE_NONE = 1;
+  NETWORK_MODE_HOST = 2;
+}
+
+message CreateSessionRequest {
+  string session_id = 1;
+  optional SandboxConfig config = 2;
+}
+
+message DestroySessionRequest {
+  string session_id = 1;
+}
+
+message DestroySessionResponse {}
+
+message GetSessionRequest {
+  string session_id = 1;
+}
+
+message ListSessionsRequest {}
+
+message ListSessionsResponse {
+  repeated SessionInfo sessions = 1;
+}
+
+message SessionResponse {
+  SessionInfo session = 1;
+}
+
+message SessionInfo {
+  string sandbox_id = 1;
+  string session_id = 2;
+  SandboxStatus status = 3;
+  google.protobuf.Timestamp created_at = 4;
+  google.protobuf.Timestamp last_activity = 5;
+  uint64 inactivity_timeout_secs = 6;
+  string container_id = 7;
+  string network_id = 8;
+  map<uint32, uint32> ports = 9;
+  repeated McpServerInfo mcp_servers = 10;
+}
+
+enum SandboxStatus {
+  SANDBOX_STATUS_UNSPECIFIED = 0;
+  SANDBOX_STATUS_CREATING = 1;
+  SANDBOX_STATUS_RUNNING = 2;
+  SANDBOX_STATUS_STOPPING = 3;
+  SANDBOX_STATUS_DESTROYED = 4;
+  SANDBOX_STATUS_ERROR = 5;
+}
+
+message McpServerInfo {
+  string name = 1;
+  uint32 pid = 2;
+  string command = 3;
+  bool running = 4;
+}
+
+// ─── Exec Messages ─────────────────────────────────────────────────
+
+message RunCommandRequest {
+  string session_id = 1;
+  string command = 2;
+  repeated string args = 3;
+  optional string working_dir = 4;
+  map<string, string> env = 5;
+  optional uint64 timeout_secs = 6;
+}
+
+message ExecResponse {
+  int64 exit_code = 1;
+  string stdout = 2;
+  string stderr = 3;
+}
+
+// Streaming event for server-streaming RPCs.
+message ExecEvent {
+  oneof event {
+    OutputChunk output = 1;
+    ExecCompleted completed = 2;
+    ExecError error = 3;
+  }
+}
+
+message OutputChunk {
+  OutputStream stream = 1;
+  string data = 2;
+}
+
+enum OutputStream {
+  OUTPUT_STREAM_UNSPECIFIED = 0;
+  OUTPUT_STREAM_STDOUT = 1;
+  OUTPUT_STREAM_STDERR = 2;
+}
+
+message ExecCompleted {
+  int64 exit_code = 1;
+}
+
+message ExecError {
+  string message = 1;
+}
+
+// ─── Package Messages ──────────────────────────────────────────────
+
+message InstallPackagesRequest {
+  string session_id = 1;
+  PackageManager manager = 2;
+  repeated string packages = 3;
+}
+
+enum PackageManager {
+  PACKAGE_MANAGER_UNSPECIFIED = 0;
+  PACKAGE_MANAGER_APT = 1;
+  PACKAGE_MANAGER_PIP = 2;
+  PACKAGE_MANAGER_NPM = 3;
+}
