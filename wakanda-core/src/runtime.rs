@@ -42,25 +42,41 @@ pub trait SandboxRuntime: Send + Sync {
     /// Install packages inside a running sandbox.
     async fn install_packages(&self, sandbox_id: &str, request: &PackageInstallRequest) -> Result<ExecResult>;
 
-    /// Start an MCP server inside a sandbox.
+    /// Register an MCP server configuration inside a sandbox.
+    ///
+    /// Validates the request and stores the config in the registry without
+    /// spawning a process. The actual process is spawned later when a
+    /// WebSocket tunnel connects via `attach_mcp_server`.
+    ///
+    /// Returns `McpServerInfo` with `running: false` and no PID.
     async fn start_mcp_server(
         &self,
         sandbox_id: &str,
         request: &McpServerStartRequest,
     ) -> Result<McpServerInfo>;
 
-    /// Stop a running MCP server inside a sandbox.
+    /// Stop an MCP server inside a sandbox.
+    ///
+    /// Removes the server config from the registry and kills any active
+    /// process if one is running.
     async fn stop_mcp_server(&self, sandbox_id: &str, server_name: &str) -> Result<()>;
 
-    /// Attach to a running MCP server's stdin/stdout for stdio transport proxying.
+    /// Attach to a registered MCP server for stdio transport proxying.
     ///
-    /// Creates a new `docker exec` session that connects to the MCP server
-    /// process's stdin/stdout, returning a bidirectional `McpConnection`.
+    /// Looks up the registered server config and spawns a fresh process,
+    /// returning a bidirectional `McpConnection` with stdin/stdout streams.
     async fn attach_mcp_server(
         &self,
         sandbox_id: &str,
         server_name: &str,
     ) -> Result<McpConnection>;
+
+    /// Clean up an MCP server's process without removing its config from the registry.
+    ///
+    /// Kills the running process but keeps the server entry registered so that
+    /// a subsequent `attach_mcp_server` call can spawn a fresh process.
+    /// Used when a WebSocket tunnel disconnects.
+    async fn cleanup_mcp_server(&self, sandbox_id: &str, server_name: &str) -> Result<()>;
 
     /// Get the current status/info of a sandbox.
     async fn get_sandbox_status(&self, sandbox_id: &str) -> Result<SandboxInfo>;

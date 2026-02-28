@@ -1,4 +1,5 @@
 mod exec;
+mod mcp;
 mod sessions;
 
 use axum::http::StatusCode;
@@ -13,6 +14,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .merge(sessions::router())
         .merge(exec::router())
+        .merge(mcp::router())
 }
 
 /// Standard error response body.

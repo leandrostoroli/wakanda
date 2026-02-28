@@ -157,6 +157,22 @@ impl SessionManager {
             .await
     }
 
+    /// Clean up an MCP server's process on tunnel disconnect.
+    ///
+    /// Kills the running process but keeps the server config registered,
+    /// allowing a fresh process to spawn on the next WebSocket connect.
+    pub async fn cleanup_mcp_server(
+        &self,
+        session_id: &str,
+        server_name: &str,
+    ) -> Result<()> {
+        let info = self.get_session(session_id)?;
+        self.touch(session_id);
+        self.runtime
+            .cleanup_mcp_server(&info.sandbox_id, server_name)
+            .await
+    }
+
     /// Destroy all sessions whose `last_activity` exceeds their configured timeout.
     ///
     /// Returns the list of session IDs that were destroyed.

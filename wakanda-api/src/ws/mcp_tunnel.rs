@@ -115,6 +115,20 @@ async fn handle_mcp_tunnel(
         }
     }
 
+    // Clean up the MCP server process (kill it, but keep config registered
+    // so the next WebSocket connect can spawn a fresh process).
+    if let Err(e) = session_manager
+        .cleanup_mcp_server(&session_id, &server_name)
+        .await
+    {
+        warn!(
+            session_id,
+            server_name,
+            error = %e,
+            "MCP tunnel: failed to clean up MCP server process"
+        );
+    }
+
     session_manager.touch(&session_id);
     info!(session_id, server_name, "MCP tunnel: closed");
 }

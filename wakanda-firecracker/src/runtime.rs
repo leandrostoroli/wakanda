@@ -455,6 +455,17 @@ impl SandboxRuntime for FirecrackerRuntime {
         })
     }
 
+    async fn cleanup_mcp_server(&self, sandbox_id: &str, server_name: &str) -> Result<()> {
+        info!(
+            sandbox_id,
+            server_name, "Cleaning up MCP server process in Firecracker sandbox (tunnel disconnect)"
+        );
+        // For Firecracker, the agent manages MCP processes internally.
+        // A stop+re-register would be needed for full cleanup, but for now
+        // this is a no-op since the agent handles process lifecycle.
+        Ok(())
+    }
+
     /// Get sandbox status by checking VM state and pinging the agent.
     ///
     /// Unlike a simple cache lookup, this method verifies the VM is actually

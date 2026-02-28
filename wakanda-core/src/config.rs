@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -22,6 +23,86 @@ impl Default for ServerConfig {
             grpc_addr: "0.0.0.0:50051".parse().unwrap(),
             runtime: RuntimeConfig::default(),
             pool: PoolConfig::default(),
+        }
+    }
+}
+
+impl ServerConfig {
+    /// Build configuration from environment variables, falling back to defaults.
+    ///
+    /// Supported variables:
+    /// - `WAKANDA_LISTEN_ADDR` — REST/HTTP bind address (default: `0.0.0.0:8080`)
+    /// - `WAKANDA_GRPC_ADDR` — gRPC bind address (default: `0.0.0.0:50051`)
+    /// - `WAKANDA_RUNTIME` — `docker` or `firecracker` (default: `docker`)
+    /// - `WAKANDA_DEFAULT_IMAGE` — base image (default: `wakanda-base:latest`)
+    /// - `WAKANDA_CPU_LIMIT` — CPU cores per sandbox (default: `1.0`)
+    /// - `WAKANDA_MEMORY_LIMIT` — memory bytes per sandbox (default: `536870912`)
+    /// - `WAKANDA_INACTIVITY_TIMEOUT` — seconds before idle reap (default: `600`)
+    /// - `WAKANDA_POOL_SIZE` — pre-warmed pool target (default: `5`)
+    /// - `WAKANDA_POOL_MIN_READY` — minimum ready containers (default: `2`)
+    /// - `WAKANDA_POOL_CHECK_INTERVAL` — pool health check seconds (default: `5`)
+    /// - `WAKANDA_FIRECRACKER_BIN` — path to firecracker binary
+    /// - `WAKANDA_JAILER_BIN` — path to jailer binary
+    /// - `WAKANDA_KERNEL_PATH` — path to vmlinux kernel image
+    /// - `WAKANDA_ROOTFS_PATH` — path to root filesystem image
+    /// - `WAKANDA_KERNEL_BOOT_ARGS` — kernel boot arguments
+    /// - `WAKANDA_USE_JAILER` — `true` or `false`
+    pub fn from_env() -> Self {
+        let defaults = Self::default();
+
+        fn env_or<T: std::str::FromStr>(key: &str, default: T) -> T {
+            env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        }
+
+        let backend = match env::var("WAKANDA_RUNTIME").as_deref() {
+            Ok("firecracker") => RuntimeBackend::Firecracker,
+            _ => defaults.runtime.backend,
+        };
+
+        let fc = &defaults.runtime.firecracker;
+
+        Self {
+            listen_addr: env_or("WAKANDA_LISTEN_ADDR", defaults.listen_addr),
+            grpc_addr: env_or("WAKANDA_GRPC_ADDR", defaults.grpc_addr),
+            runtime: RuntimeConfig {
+                backend,
+                default_image: env::var("WAKANDA_DEFAULT_IMAGE")
+                    .unwrap_or(defaults.runtime.default_image),
+                default_cpu_limit: env_or("WAKANDA_CPU_LIMIT", defaults.runtime.default_cpu_limit),
+                default_memory_limit: env_or(
+                    "WAKANDA_MEMORY_LIMIT",
+                    defaults.runtime.default_memory_limit,
+                ),
+                default_inactivity_timeout_secs: env_or(
+                    "WAKANDA_INACTIVITY_TIMEOUT",
+                    defaults.runtime.default_inactivity_timeout_secs,
+                ),
+                firecracker: FirecrackerConfig {
+                    firecracker_bin: env::var("WAKANDA_FIRECRACKER_BIN")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|_| fc.firecracker_bin.clone()),
+                    jailer_bin: env::var("WAKANDA_JAILER_BIN")
+                        .map(|v| Some(PathBuf::from(v)))
+                        .unwrap_or_else(|_| fc.jailer_bin.clone()),
+                    kernel_path: env::var("WAKANDA_KERNEL_PATH")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|_| fc.kernel_path.clone()),
+                    rootfs_path: env::var("WAKANDA_ROOTFS_PATH")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|_| fc.rootfs_path.clone()),
+                    kernel_boot_args: env::var("WAKANDA_KERNEL_BOOT_ARGS")
+                        .unwrap_or_else(|_| fc.kernel_boot_args.clone()),
+                    use_jailer: env_or("WAKANDA_USE_JAILER", fc.use_jailer),
+                },
+            },
+            pool: PoolConfig {
+                pool_size: env_or("WAKANDA_POOL_SIZE", defaults.pool.pool_size),
+                min_ready: env_or("WAKANDA_POOL_MIN_READY", defaults.pool.min_ready),
+                check_interval_secs: env_or(
+                    "WAKANDA_POOL_CHECK_INTERVAL",
+                    defaults.pool.check_interval_secs,
+                ),
+            },
         }
     }
 }

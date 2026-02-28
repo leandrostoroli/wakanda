@@ -99,9 +99,9 @@ impl SandboxRuntime for MockRuntime {
     ) -> Result<McpServerInfo> {
         Ok(McpServerInfo {
             name: request.name.clone(),
-            pid: Some(12345),
+            pid: None,
             command: request.command.clone(),
-            running: true,
+            running: false,
         })
     }
 
@@ -136,6 +136,10 @@ impl SandboxRuntime for MockRuntime {
         let input: Pin<Box<dyn AsyncWrite + Send>> = Box::pin(tokio::io::sink());
 
         Ok(McpConnection { output, input })
+    }
+
+    async fn cleanup_mcp_server(&self, _sandbox_id: &str, _server_name: &str) -> Result<()> {
+        Ok(())
     }
 
     async fn get_sandbox_status(&self, sandbox_id: &str) -> Result<SandboxInfo> {

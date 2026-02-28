@@ -560,7 +560,7 @@ impl SandboxRuntime for DockerRuntime {
         sandbox_id: &str,
         request: &McpServerStartRequest,
     ) -> Result<McpServerInfo> {
-        tracing::info!(sandbox_id, name = %request.name, command = %request.command, "Starting MCP server");
+        tracing::info!(sandbox_id, name = %request.name, command = %request.command, "Registering MCP server");
         let container_id = self.resolve_container_id(sandbox_id).await?;
         mcp::docker_start_mcp_server(
             &self.client,
@@ -593,6 +593,19 @@ impl SandboxRuntime for DockerRuntime {
         tracing::info!(sandbox_id, server_name, "Attaching to MCP server for tunnel");
         let container_id = self.resolve_container_id(sandbox_id).await?;
         mcp::docker_attach_mcp_server(
+            &self.client,
+            &container_id,
+            sandbox_id,
+            server_name,
+            &self.mcp_registry,
+        )
+        .await
+    }
+
+    async fn cleanup_mcp_server(&self, sandbox_id: &str, server_name: &str) -> Result<()> {
+        tracing::info!(sandbox_id, server_name, "Cleaning up MCP server process (tunnel disconnect)");
+        let container_id = self.resolve_container_id(sandbox_id).await?;
+        mcp::docker_cleanup_mcp_server(
             &self.client,
             &container_id,
             sandbox_id,
@@ -655,13 +668,19 @@ impl SandboxRuntime for DockerRuntime {
             .map(|dt| dt.with_timezone(&chrono::Utc))
             .unwrap_or_else(chrono::Utc::now);
 
-        let mcp_servers = self
-            .mcp_registry
-            .list(sandbox_id)
-            .await
-            .into_iter()
-            .map(|p| p.to_info(true))
-            .collect();
+        let mut mcp_servers: Vec<McpServerInfo> = Vec::new();
+        for config in self.mcp_registry.list_configs(sandbox_id).await {
+            let running = self.mcp_registry.is_active(sandbox_id, &config.name).await;
+            let mut info = config.to_info();
+            if running {
+                // If there's an active process, get the PID from it.
+                if let Some(process) = self.mcp_registry.get(sandbox_id, &config.name).await {
+                    info.pid = Some(process.pid);
+                    info.running = true;
+                }
+            }
+            mcp_servers.push(info);
+        }
 
         Ok(SandboxInfo {
             sandbox_id: sandbox_id.to_string(),

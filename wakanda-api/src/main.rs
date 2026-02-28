@@ -29,7 +29,10 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let config = ServerConfig::default();
+    // Load .env file if present (does not override existing env vars).
+    dotenvy::dotenv().ok();
+
+    let config = ServerConfig::from_env();
 
     tracing::info!("Wakanda sandbox orchestrator starting");
     tracing::info!(backend = ?config.runtime.backend, "Runtime backend");

@@ -150,7 +150,9 @@ async fn start_and_attach_mcp_lifecycle() {
         .unwrap();
 
     assert_eq!(mcp_info.name, "test-mcp");
-    assert!(mcp_info.running);
+    // After the lifecycle refactor, start_mcp_server only registers config;
+    // the process is spawned lazily on attach_mcp_server, so running is false here.
+    assert!(!mcp_info.running);
 
     let conn = mgr
         .attach_mcp_server("lifecycle", "test-mcp")

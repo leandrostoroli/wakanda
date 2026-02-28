@@ -59,8 +59,10 @@ pub struct SandboxConfig {
     /// Memory limit in bytes.
     pub memory_limit: Option<u64>,
     /// Inactivity timeout in seconds. Defaults to 600 (10 minutes).
+    #[serde(default = "default_inactivity_timeout")]
     pub inactivity_timeout_secs: u64,
     /// Environment variables to set inside the sandbox.
+    #[serde(default)]
     pub env: HashMap<String, String>,
     /// Bind mounts to map host paths into the sandbox.
     #[serde(default)]
@@ -82,6 +84,10 @@ impl Default for SandboxConfig {
             network_mode: NetworkMode::default(),
         }
     }
+}
+
+fn default_inactivity_timeout() -> u64 {
+    600
 }
 
 /// Information about a running sandbox instance.
