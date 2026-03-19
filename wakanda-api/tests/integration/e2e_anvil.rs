@@ -45,6 +45,11 @@ struct MockAnvilState {
     capabilities: Arc<Mutex<Vec<ToolCapability>>>,
     /// Base URL of the mock server (set after binding).
     base_url: Arc<Mutex<String>>,
+    /// Number of times `/capabilities` has been called (for retry testing).
+    capabilities_call_count: Arc<Mutex<u32>>,
+    /// If set, return empty capabilities for the first N calls to simulate
+    /// a container that needs time to initialise [REQ-03].
+    capabilities_empty_until_attempt: Arc<Mutex<u32>>,
 }
 
 impl MockAnvilState {
@@ -55,12 +60,22 @@ impl MockAnvilState {
             exec_log: Arc::new(Mutex::new(Vec::new())),
             capabilities: Arc::new(Mutex::new(Vec::new())),
             base_url: Arc::new(Mutex::new(String::new())),
+            capabilities_call_count: Arc::new(Mutex::new(0)),
+            capabilities_empty_until_attempt: Arc::new(Mutex::new(0)),
         }
     }
 
     /// Set the capabilities that `/capabilities` will return.
     fn with_capabilities(self, caps: Vec<ToolCapability>) -> Self {
         *self.capabilities.lock().unwrap() = caps;
+        self
+    }
+
+    /// Simulate a container that returns empty capabilities on the first
+    /// `n` calls, then returns real capabilities. This exercises the retry
+    /// path in `discover_capabilities_with_retry` [REQ-03].
+    fn with_empty_capabilities_until_attempt(self, n: u32) -> Self {
+        *self.capabilities_empty_until_attempt.lock().unwrap() = n;
         self
     }
 }
@@ -120,14 +135,18 @@ async fn mock_build_status_handler(
         .ok_or(StatusCode::NOT_FOUND)
 }
 
-/// POST /catalog/{name}/spawn — spawn a container instance.
+/// POST /catalog/{*rest} — spawn a container instance.
 /// Returns the mock server's own address as the endpoint so runtime_exec
 /// calls route back to the mock.
+/// Uses a wildcard path because package names may contain forward slashes
+/// (e.g. GitHub URLs like `https://github.com/jqlang/jq`).
 async fn mock_spawn_handler(
     State(state): State<MockAnvilState>,
-    Path(name): Path<String>,
+    Path(rest): Path<String>,
     Json(_body): Json<Value>,
 ) -> Result<(StatusCode, Json<AnvilContainer>), StatusCode> {
+    // Strip trailing "/spawn" from the wildcard capture to get the catalog name.
+    let name = rest.strip_suffix("/spawn").unwrap_or(&rest).to_string();
     let base_url = state.base_url.lock().unwrap().clone();
 
     let now = Utc::now();
@@ -187,9 +206,27 @@ async fn mock_remove_container_handler(
 }
 
 /// GET /capabilities — return the capabilities of the mock container runtime.
+///
+/// Supports simulating slow container initialisation: if
+/// `capabilities_empty_until_attempt` is set, returns empty capabilities
+/// for the first N calls to exercise the retry path [REQ-03].
 async fn mock_capabilities_handler(
     State(state): State<MockAnvilState>,
 ) -> Json<CapabilitiesResponse> {
+    let mut count = state.capabilities_call_count.lock().unwrap();
+    *count += 1;
+    let current_call = *count;
+    drop(count);
+
+    let empty_until = *state.capabilities_empty_until_attempt.lock().unwrap();
+
+    if empty_until > 0 && current_call <= empty_until {
+        // Simulate container not yet ready — return empty capabilities.
+        return Json(CapabilitiesResponse {
+            capabilities: vec![],
+        });
+    }
+
     let capabilities = state.capabilities.lock().unwrap().clone();
     Json(CapabilitiesResponse { capabilities })
 }
@@ -233,8 +270,8 @@ async fn start_mock_anvil(
         // Build endpoints (REQ-01)
         .route("/build", post(mock_build_handler))
         .route("/build/{id}/status", get(mock_build_status_handler))
-        // Catalog / container endpoints
-        .route("/catalog/{name}/spawn", post(mock_spawn_handler))
+        // Catalog / container endpoints (wildcard to support URL-based package names)
+        .route("/catalog/{*rest}", post(mock_spawn_handler))
         .route("/containers/{id}/stop", post(mock_stop_handler))
         .route("/containers/{id}", delete(mock_remove_container_handler))
         // In-container runtime endpoints (REQ-02 capability discovery + REQ-05 exec)
@@ -302,17 +339,20 @@ async fn e2e_build_discover_list_call() {
     let anvil = AnvilClient::from_url(&anvil_url);
     let build_manager = BuildManager::new(anvil, catalog.clone());
 
+    // Use a full GitHub URL as the package name [REQ-01].
+    let pkg_name = "https://github.com/jqlang/jq";
+
     // ── Step 1: Build the package (REQ-01) ──────────────────────────
     //
     // BuildManager.ensure_package_available triggers a build, polls
     // until complete, spawns a temp container for discovery, and
     // registers the tools.
     let entry = build_manager
-        .ensure_package_available("jq")
+        .ensure_package_available(pkg_name)
         .await
         .expect("build + discovery should succeed");
 
-    assert_eq!(entry.name, "jq");
+    assert_eq!(entry.name, pkg_name);
     assert_eq!(entry.build_status, BuildStatus::Completed);
     assert_eq!(entry.ecosystem, "system");
     assert!(entry.capabilities_discovered_at.is_some());
@@ -323,7 +363,7 @@ async fn e2e_build_discover_list_call() {
     assert_eq!(catalog.package_count(), 1);
     assert_eq!(catalog.tool_count(), 2);
 
-    let pkg = catalog.get_package("jq").unwrap();
+    let pkg = catalog.get_package(pkg_name).unwrap();
     assert_eq!(pkg.tools.len(), 2);
     // Tools should have the correct names.
     let tool_names: Vec<&str> = pkg.tools.iter().map(|t| t.name.as_str()).collect();
@@ -331,13 +371,16 @@ async fn e2e_build_discover_list_call() {
     assert!(tool_names.contains(&"slurp"));
 
     // Verify tool details are correct.
-    let query_tool = catalog.get_tool("jq__query").unwrap();
+    let qualified_query = format!("{pkg_name}__query");
+    let qualified_slurp = format!("{pkg_name}__slurp");
+
+    let query_tool = catalog.get_tool(&qualified_query).unwrap();
     assert_eq!(query_tool.description, "Run a jq query on JSON input");
-    assert_eq!(query_tool.parent_package_name, "jq");
+    assert_eq!(query_tool.parent_package_name, pkg_name);
     assert_eq!(query_tool.parameter_schema["type"], "object");
     assert!(query_tool.parameter_schema["properties"]["input"].is_object());
 
-    let slurp_tool = catalog.get_tool("jq__slurp").unwrap();
+    let slurp_tool = catalog.get_tool(&qualified_slurp).unwrap();
     assert_eq!(
         slurp_tool.description,
         "Slurp multiple JSON values into an array"
@@ -355,7 +398,7 @@ async fn e2e_build_discover_list_call() {
     // A build record should exist.
     assert_eq!(mock_state.builds.lock().unwrap().len(), 1);
     let build = &mock_state.builds.lock().unwrap()[0];
-    assert_eq!(build.input, "jq");
+    assert_eq!(build.input, pkg_name);
     assert_eq!(build.status, BuildStatus::Completed);
 
     // ── Step 3: MCP tools/list returns discovered tools (REQ-04) ────
@@ -383,8 +426,8 @@ async fn e2e_build_discover_list_call() {
     assert_eq!(list_result.tools.len(), 2);
 
     // Tools are sorted alphabetically by qualified name.
-    assert_eq!(list_result.tools[0].name, "jq__query");
-    assert_eq!(list_result.tools[1].name, "jq__slurp");
+    assert_eq!(list_result.tools[0].name, qualified_query);
+    assert_eq!(list_result.tools[1].name, qualified_slurp);
 
     // Each tool should have a description and schema.
     assert_eq!(
@@ -398,11 +441,11 @@ async fn e2e_build_discover_list_call() {
 
     // ── Step 4: MCP tools/call executes tool in container ───────────
     //
-    // First call lazily spawns a container for the "jq" package.
+    // First call lazily spawns a container for the package.
     let call_req = make_request(
         "tools/call",
         Some(json!({
-            "name": "jq__query",
+            "name": qualified_query,
             "arguments": { "input": "{\"key\": \"value\"}" }
         })),
     );
@@ -448,7 +491,7 @@ async fn e2e_build_discover_list_call() {
     let call_req2 = make_request(
         "tools/call",
         Some(json!({
-            "name": "jq__slurp",
+            "name": qualified_slurp,
             "arguments": { "input": "[1,2,3]" }
         })),
     );
@@ -503,23 +546,26 @@ async fn e2e_duplicate_build_returns_cached() {
     let anvil = AnvilClient::from_url(&anvil_url);
     let build_manager = BuildManager::new(anvil, catalog.clone());
 
+    // Use a full GitHub URL as the package name [REQ-01].
+    let pkg_name = "https://github.com/piuccio/cowsay";
+
     // First build triggers the full pipeline.
     let entry1 = build_manager
-        .ensure_package_available("cowsay")
+        .ensure_package_available(pkg_name)
         .await
         .expect("first build should succeed");
-    assert_eq!(entry1.name, "cowsay");
+    assert_eq!(entry1.name, pkg_name);
     assert_eq!(entry1.tools.len(), 1);
 
     // Second call should return the cached entry (no new build).
     let builds_before = mock_state.builds.lock().unwrap().len();
     let entry2 = build_manager
-        .ensure_package_available("cowsay")
+        .ensure_package_available(pkg_name)
         .await
         .expect("cached lookup should succeed");
     let builds_after = mock_state.builds.lock().unwrap().len();
 
-    assert_eq!(entry2.name, "cowsay");
+    assert_eq!(entry2.name, pkg_name);
     assert_eq!(builds_before, builds_after, "no new build should be triggered");
 
     handle.abort();
@@ -548,8 +594,11 @@ async fn e2e_discovery_filters_errored_capabilities() {
     let anvil = AnvilClient::from_url(&anvil_url);
     let build_manager = BuildManager::new(anvil, catalog.clone());
 
+    // Use a full GitHub URL as the package name [REQ-01].
+    let pkg_name = "https://github.com/example/mixed-caps";
+
     let entry = build_manager
-        .ensure_package_available("mixed")
+        .ensure_package_available(pkg_name)
         .await
         .expect("build should succeed");
 
@@ -558,8 +607,8 @@ async fn e2e_discovery_filters_errored_capabilities() {
     assert_eq!(entry.tools[0].name, "good");
 
     assert_eq!(catalog.tool_count(), 1);
-    assert!(catalog.get_tool("mixed__good").is_some());
-    assert!(catalog.get_tool("mixed__broken").is_none());
+    assert!(catalog.get_tool(&format!("{pkg_name}__good")).is_some());
+    assert!(catalog.get_tool(&format!("{pkg_name}__broken")).is_none());
 
     handle.abort();
 }
@@ -589,19 +638,26 @@ async fn e2e_multiple_packages_independent_containers() {
     let anvil = AnvilClient::from_url(&anvil_url);
     let build_manager = BuildManager::new(anvil, catalog.clone());
 
+    // Use full GitHub URLs as package names [REQ-01].
+    let pkg_alpha = "https://github.com/example/pkg-alpha";
+    let pkg_beta = "https://github.com/example/pkg-beta";
+
     // Build two different packages.
     build_manager
-        .ensure_package_available("pkg_alpha")
+        .ensure_package_available(pkg_alpha)
         .await
         .expect("alpha build should succeed");
     build_manager
-        .ensure_package_available("pkg_beta")
+        .ensure_package_available(pkg_beta)
         .await
         .expect("beta build should succeed");
 
+    let qualified_alpha = format!("{pkg_alpha}__execute");
+    let qualified_beta = format!("{pkg_beta}__execute");
+
     assert_eq!(catalog.package_count(), 2);
-    assert!(catalog.get_tool("pkg_alpha__execute").is_some());
-    assert!(catalog.get_tool("pkg_beta__execute").is_some());
+    assert!(catalog.get_tool(&qualified_alpha).is_some());
+    assert!(catalog.get_tool(&qualified_beta).is_some());
 
     // Set up MCP proxy and call tools from both packages.
     let anvil_client = Arc::new(AnvilClient::from_url(&anvil_url));
@@ -628,14 +684,14 @@ async fn e2e_multiple_packages_independent_containers() {
     let call_alpha = make_request(
         "tools/call",
         Some(json!({
-            "name": "pkg_alpha__execute",
+            "name": qualified_alpha,
             "arguments": { "input": "hello" }
         })),
     );
     let call_beta = make_request(
         "tools/call",
         Some(json!({
-            "name": "pkg_beta__execute",
+            "name": qualified_beta,
             "arguments": { "input": "world" }
         })),
     );
@@ -679,6 +735,386 @@ async fn e2e_multiple_packages_independent_containers() {
     // Cleanup stops both containers.
     proxy_sessions.cleanup_session("multi-session").await;
     assert_eq!(proxy_sessions.session_count(), 0);
+
+    handle.abort();
+}
+
+/// GitHub URL as package name works through the full pipeline [REQ-01].
+///
+/// Validates that package names containing forward slashes (like full
+/// GitHub URLs) are correctly handled through the wildcard route, producing
+/// a complete build -> discover -> list -> call cycle.
+#[tokio::test]
+async fn e2e_github_url_package_name() {
+    let capabilities = vec![ToolCapability {
+        tool: "run".to_string(),
+        help: json!({
+            "description": "Run the tool",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" }
+                }
+            }
+        }),
+        error: None,
+    }];
+
+    let mock_state = MockAnvilState::new().with_capabilities(capabilities);
+    let (anvil_url, mock_state, handle) = start_mock_anvil(mock_state).await;
+
+    let catalog = Arc::new(InMemoryToolCatalog::new());
+    let anvil = AnvilClient::from_url(&anvil_url);
+    let build_manager = BuildManager::new(anvil, catalog.clone());
+
+    // Full GitHub URL as the package name — contains slashes that would
+    // break non-wildcard path parameters.
+    let pkg_url = "https://github.com/jqlang/jq";
+
+    let entry = build_manager
+        .ensure_package_available(pkg_url)
+        .await
+        .expect("build with GitHub URL should succeed");
+
+    assert_eq!(entry.name, pkg_url);
+    assert_eq!(entry.build_status, BuildStatus::Completed);
+    assert_eq!(entry.tools.len(), 1);
+    assert_eq!(entry.tools[0].name, "run");
+
+    // Catalog should contain the tool with a URL-prefixed qualified name.
+    let qualified = format!("{pkg_url}__run");
+    let tool = catalog.get_tool(&qualified).unwrap();
+    assert_eq!(tool.parent_package_name, pkg_url);
+
+    // Build input should be the full URL.
+    let build = &mock_state.builds.lock().unwrap()[0];
+    assert_eq!(build.input, pkg_url);
+
+    // MCP tools/list should return the URL-qualified tool name.
+    let anvil_client = Arc::new(AnvilClient::from_url(&anvil_url));
+    let proxy_sessions = Arc::new(McpProxySessionManager::new(
+        anvil_client.clone(),
+        catalog.clone(),
+    ));
+    let catalog_trait: Arc<dyn ToolCatalog> = catalog.clone();
+
+    let list_req = make_request("tools/list", None);
+    let resp = handle_request(
+        &catalog_trait,
+        &proxy_sessions,
+        &anvil_client,
+        None,
+        &list_req,
+    )
+    .await;
+
+    assert!(resp.error.is_none());
+    let list_result: ToolsListResult = serde_json::from_value(resp.result.unwrap()).unwrap();
+    assert_eq!(list_result.tools.len(), 1);
+    assert_eq!(list_result.tools[0].name, qualified);
+
+    // MCP tools/call should execute successfully.
+    let call_req = make_request(
+        "tools/call",
+        Some(json!({
+            "name": qualified,
+            "arguments": { "input": "test" }
+        })),
+    );
+    let resp = handle_request(
+        &catalog_trait,
+        &proxy_sessions,
+        &anvil_client,
+        Some("url-session"),
+        &call_req,
+    )
+    .await;
+
+    assert!(
+        resp.error.is_none(),
+        "tools/call with URL package should succeed: {:?}",
+        resp.error
+    );
+    let call_result: ToolCallResult = serde_json::from_value(resp.result.unwrap()).unwrap();
+    assert!(!call_result.is_error);
+
+    proxy_sessions.cleanup_session("url-session").await;
+    handle.abort();
+}
+
+/// Empty capabilities response results in a package with zero tools [REQ-02] [REQ-03].
+///
+/// Validates that when the container's `/capabilities` endpoint returns an
+/// empty array, the pipeline still succeeds (no panic/error) but the package
+/// is registered with zero tools and MCP tools/list returns nothing for it.
+#[tokio::test]
+async fn e2e_empty_capabilities_registers_package_with_no_tools() {
+    let mock_state = MockAnvilState::new().with_capabilities(vec![]);
+    let (anvil_url, _mock_state, handle) = start_mock_anvil(mock_state).await;
+
+    let catalog = Arc::new(InMemoryToolCatalog::new());
+    let anvil = AnvilClient::from_url(&anvil_url);
+    let build_manager = BuildManager::new(anvil, catalog.clone());
+
+    // Use a full GitHub URL as the package name [REQ-01].
+    let pkg_name = "https://github.com/example/empty-caps";
+
+    let entry = build_manager
+        .ensure_package_available(pkg_name)
+        .await
+        .expect("build should succeed even with empty capabilities");
+
+    assert_eq!(entry.name, pkg_name);
+    assert_eq!(entry.build_status, BuildStatus::Completed);
+    assert!(
+        entry.tools.is_empty(),
+        "empty capabilities should produce zero tools"
+    );
+    assert!(entry.capabilities_discovered_at.is_some());
+
+    assert_eq!(catalog.package_count(), 1);
+    assert_eq!(catalog.tool_count(), 0);
+
+    let pkg = catalog.get_package(pkg_name).unwrap();
+    assert!(pkg.tools.is_empty());
+
+    // MCP tools/list should return an empty tools array.
+    let anvil_client = Arc::new(AnvilClient::from_url(&anvil_url));
+    let proxy_sessions = Arc::new(McpProxySessionManager::new(
+        anvil_client.clone(),
+        catalog.clone(),
+    ));
+    let catalog_trait: Arc<dyn ToolCatalog> = catalog.clone();
+
+    let list_req = make_request("tools/list", None);
+    let resp = handle_request(
+        &catalog_trait,
+        &proxy_sessions,
+        &anvil_client,
+        None,
+        &list_req,
+    )
+    .await;
+
+    assert!(resp.error.is_none(), "tools/list should succeed");
+    let list_result: ToolsListResult = serde_json::from_value(resp.result.unwrap()).unwrap();
+    assert!(
+        list_result.tools.is_empty(),
+        "tools/list should return no tools for empty capabilities"
+    );
+
+    handle.abort();
+}
+
+/// All capabilities errored results in zero usable tools [REQ-02] [REQ-03].
+///
+/// Validates that when every capability has an introspection error, the
+/// package is registered but with zero tools after filtering.
+#[tokio::test]
+async fn e2e_all_capabilities_errored_results_in_no_tools() {
+    let capabilities = vec![
+        ToolCapability {
+            tool: "broken1".to_string(),
+            help: json!({}),
+            error: Some("timeout during introspection".to_string()),
+        },
+        ToolCapability {
+            tool: "broken2".to_string(),
+            help: json!({}),
+            error: Some("command not found".to_string()),
+        },
+    ];
+
+    let mock_state = MockAnvilState::new().with_capabilities(capabilities);
+    let (anvil_url, _mock_state, handle) = start_mock_anvil(mock_state).await;
+
+    let catalog = Arc::new(InMemoryToolCatalog::new());
+    let anvil = AnvilClient::from_url(&anvil_url);
+    let build_manager = BuildManager::new(anvil, catalog.clone());
+
+    // Use a full GitHub URL as the package name [REQ-01].
+    let pkg_name = "https://github.com/example/all-errored";
+
+    let entry = build_manager
+        .ensure_package_available(pkg_name)
+        .await
+        .expect("build should succeed even when all capabilities errored");
+
+    assert_eq!(entry.name, pkg_name);
+    assert!(
+        entry.tools.is_empty(),
+        "all-errored capabilities should produce zero tools"
+    );
+
+    assert_eq!(catalog.package_count(), 1);
+    assert_eq!(catalog.tool_count(), 0);
+
+    handle.abort();
+}
+
+/// Capability discovery retries when the container initially returns empty
+/// capabilities, then succeeds once the container is ready [REQ-03].
+///
+/// Validates that `discover_capabilities_with_retry` actually exercises the
+/// retry path: the mock returns empty on the first call (simulating a
+/// container that hasn't finished initialising) and real capabilities on
+/// the second call.
+#[tokio::test]
+async fn e2e_capability_discovery_retries_on_empty_then_succeeds() {
+    let capabilities = vec![ToolCapability {
+        tool: "run".to_string(),
+        help: json!({
+            "description": "Run the tool",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" }
+                }
+            }
+        }),
+        error: None,
+    }];
+
+    // Configure mock to return empty capabilities on the first call,
+    // then return real capabilities from the second call onward.
+    let mock_state = MockAnvilState::new()
+        .with_capabilities(capabilities)
+        .with_empty_capabilities_until_attempt(1);
+    let (anvil_url, mock_state, handle) = start_mock_anvil(mock_state).await;
+
+    let catalog = Arc::new(InMemoryToolCatalog::new());
+    let anvil = AnvilClient::from_url(&anvil_url);
+    let build_manager = BuildManager::new(anvil, catalog.clone());
+
+    // Use a full GitHub URL as the package name [REQ-01].
+    let pkg_name = "https://github.com/example/retry-test";
+
+    let entry = build_manager
+        .ensure_package_available(pkg_name)
+        .await
+        .expect("build should succeed after retry");
+
+    // The retry should have succeeded — we should have tools.
+    assert_eq!(entry.name, pkg_name);
+    assert_eq!(entry.tools.len(), 1);
+    assert_eq!(entry.tools[0].name, "run");
+
+    // Verify the mock was called more than once (retry exercised).
+    let call_count = *mock_state.capabilities_call_count.lock().unwrap();
+    assert!(
+        call_count >= 2,
+        "capabilities endpoint should have been called at least twice (retry path), \
+         but was called {call_count} time(s)"
+    );
+
+    // Catalog should contain the tool.
+    assert_eq!(catalog.package_count(), 1);
+    assert_eq!(catalog.tool_count(), 1);
+    assert!(catalog.get_tool(&format!("{pkg_name}__run")).is_some());
+
+    handle.abort();
+}
+
+/// Capability discovery retries multiple times when the container returns
+/// empty on the first two calls [REQ-03].
+///
+/// Validates multi-attempt retry: empty on calls 1 and 2, success on call 3.
+#[tokio::test]
+async fn e2e_capability_discovery_retries_twice_then_succeeds() {
+    let capabilities = vec![ToolCapability {
+        tool: "process".to_string(),
+        help: json!({
+            "description": "Process data",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "data": { "type": "string" }
+                }
+            }
+        }),
+        error: None,
+    }];
+
+    // Empty on calls 1 and 2, real capabilities on call 3.
+    let mock_state = MockAnvilState::new()
+        .with_capabilities(capabilities)
+        .with_empty_capabilities_until_attempt(2);
+    let (anvil_url, mock_state, handle) = start_mock_anvil(mock_state).await;
+
+    let catalog = Arc::new(InMemoryToolCatalog::new());
+    let anvil = AnvilClient::from_url(&anvil_url);
+    let build_manager = BuildManager::new(anvil, catalog.clone());
+
+    let pkg_name = "https://github.com/example/retry-twice";
+
+    let entry = build_manager
+        .ensure_package_available(pkg_name)
+        .await
+        .expect("build should succeed after two retries");
+
+    assert_eq!(entry.tools.len(), 1);
+    assert_eq!(entry.tools[0].name, "process");
+
+    // Verify the retry path was exercised: at least 3 calls.
+    let call_count = *mock_state.capabilities_call_count.lock().unwrap();
+    assert!(
+        call_count >= 3,
+        "capabilities endpoint should have been called at least 3 times, \
+         but was called {call_count} time(s)"
+    );
+
+    assert_eq!(catalog.tool_count(), 1);
+    handle.abort();
+}
+
+/// Capability discovery exhausts all retries when the container never
+/// returns capabilities [REQ-03].
+///
+/// Validates that when the mock always returns empty (simulating a container
+/// that never initialises), the retry loop completes without error but
+/// registers zero tools.
+#[tokio::test]
+async fn e2e_capability_discovery_exhausts_retries() {
+    let capabilities = vec![ToolCapability {
+        tool: "never_ready".to_string(),
+        help: json!({ "description": "Should not appear" }),
+        error: None,
+    }];
+
+    // Set empty_until_attempt higher than the retry count (3), so
+    // capabilities are never returned within the retry window.
+    let mock_state = MockAnvilState::new()
+        .with_capabilities(capabilities)
+        .with_empty_capabilities_until_attempt(10);
+    let (anvil_url, mock_state, handle) = start_mock_anvil(mock_state).await;
+
+    let catalog = Arc::new(InMemoryToolCatalog::new());
+    let anvil = AnvilClient::from_url(&anvil_url);
+    let build_manager = BuildManager::new(anvil, catalog.clone());
+
+    let pkg_name = "https://github.com/example/never-ready";
+
+    let entry = build_manager
+        .ensure_package_available(pkg_name)
+        .await
+        .expect("build should succeed even when retries exhausted");
+
+    // No tools should be discovered.
+    assert!(
+        entry.tools.is_empty(),
+        "tools should be empty when all retries return empty"
+    );
+
+    // Verify all retry attempts were made.
+    let call_count = *mock_state.capabilities_call_count.lock().unwrap();
+    assert_eq!(
+        call_count, 3,
+        "capabilities endpoint should have been called exactly 3 times \
+         (CAPABILITIES_RETRY_ATTEMPTS), but was called {call_count} time(s)"
+    );
+
+    assert_eq!(catalog.package_count(), 1);
+    assert_eq!(catalog.tool_count(), 0);
 
     handle.abort();
 }

@@ -1,10 +1,18 @@
+use std::time::Duration;
+
 use chrono::Utc;
 use serde_json::{json, Value};
-use tracing::{debug, instrument, warn};
+use tracing::{debug, info, instrument, warn};
 
 use crate::anvil::{AnvilClient, CapabilitiesResponse, ToolCapability};
 use crate::error::Result;
 use crate::tool_catalog::{InMemoryToolCatalog, PackageEntry, ToolEntry};
+
+/// How many times to retry the `/capabilities` call when it returns empty.
+const CAPABILITIES_RETRY_ATTEMPTS: u32 = 3;
+
+/// How long to wait between capability discovery retries.
+const CAPABILITIES_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 // ── Capability discovery ────────────────────────────────────────────
 
@@ -13,6 +21,11 @@ use crate::tool_catalog::{InMemoryToolCatalog, PackageEntry, ToolEntry};
 ///
 /// This is called once per package after a successful build — capabilities
 /// are identical for all instances of the same image.
+///
+/// If the initial `/capabilities` call returns an empty list, the function
+/// retries several times with a short delay. Freshly spawned containers
+/// may need a moment to initialise their runtime before capabilities are
+/// available (REQ-02 diagnostic, REQ-03 retry).
 #[instrument(skip(client, catalog))]
 pub async fn discover_and_register(
     client: &AnvilClient,
@@ -22,18 +35,33 @@ pub async fn discover_and_register(
     ecosystem: &str,
     image_tag: &str,
 ) -> Result<PackageEntry> {
-    let capabilities = discover_capabilities(client, container_endpoint).await?;
+    let capabilities = discover_capabilities_with_retry(
+        client,
+        container_endpoint,
+        package_name,
+    )
+    .await?;
 
     let tools: Vec<ToolEntry> = capabilities
         .into_iter()
         .map(|cap| capability_to_tool_entry(cap, package_name, image_tag))
         .collect();
 
-    debug!(
-        package = package_name,
-        tool_count = tools.len(),
-        "Discovered capabilities"
-    );
+    if tools.is_empty() {
+        warn!(
+            package = package_name,
+            endpoint = container_endpoint,
+            "Capability discovery returned zero usable tools after all retries. \
+             This may indicate the container's runtime is not exposing any CLI tools, \
+             or all capabilities had introspection errors."
+        );
+    } else {
+        info!(
+            package = package_name,
+            tool_count = tools.len(),
+            "Discovered capabilities"
+        );
+    }
 
     let entry = PackageEntry {
         name: package_name.to_string(),
@@ -49,6 +77,153 @@ pub async fn discover_and_register(
     Ok(entry)
 }
 
+/// Root cause categories for capability discovery failures (REQ-02).
+///
+/// Used to classify HTTP-level errors from the `/capabilities` endpoint.
+/// Empty-but-successful responses are handled separately in the retry loop
+/// (the `Ok(caps)` branch) and don't go through this classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscoveryFailureCause {
+    /// Container runtime not yet initialised (HTTP 503/connection refused).
+    ContainerNotReady,
+    /// HTTP error indicating the endpoint URL may be wrong (404, 405, etc.).
+    EndpointNotFound,
+    /// Anvil-side error (5xx other than 503).
+    AnvilServerError,
+    /// Network-level failure (DNS, connection refused, timeout).
+    NetworkError,
+}
+
+/// Classify the root cause of a capability discovery failure from the error
+/// message. This drives diagnostic logging so operators can distinguish
+/// container timing issues from misconfigured endpoints or Anvil bugs.
+fn classify_discovery_error(error: &crate::error::WakandaError) -> DiscoveryFailureCause {
+    let msg = error.to_string();
+    if msg.contains("503") || msg.contains("Service Unavailable") {
+        DiscoveryFailureCause::ContainerNotReady
+    } else if msg.contains("404") || msg.contains("405") || msg.contains("Not Found") {
+        DiscoveryFailureCause::EndpointNotFound
+    } else if msg.contains("500") || msg.contains("502") || msg.contains("504") {
+        DiscoveryFailureCause::AnvilServerError
+    } else if msg.contains("connect") || msg.contains("dns") || msg.contains("timeout") {
+        DiscoveryFailureCause::NetworkError
+    } else {
+        // Default: assume container timing issue (most common with fresh spawns).
+        DiscoveryFailureCause::ContainerNotReady
+    }
+}
+
+/// Fetch capabilities with retry logic for freshly spawned containers.
+///
+/// A newly spawned container may not have its runtime fully initialised
+/// when we first call `/capabilities`. This function retries up to
+/// [`CAPABILITIES_RETRY_ATTEMPTS`] times with a delay between attempts
+/// when the response is empty or the request fails with a transient error.
+///
+/// Each failure is classified into a root cause category (REQ-02) so that
+/// logs clearly indicate whether the issue is container timing, a wrong
+/// endpoint URL, or an Anvil-side bug.
+#[instrument(skip(client))]
+async fn discover_capabilities_with_retry(
+    client: &AnvilClient,
+    container_endpoint: &str,
+    package_name: &str,
+) -> Result<Vec<ToolCapability>> {
+    let mut last_result = Vec::new();
+
+    for attempt in 1..=CAPABILITIES_RETRY_ATTEMPTS {
+        match discover_capabilities(client, container_endpoint).await {
+            Ok(caps) if !caps.is_empty() => {
+                if attempt > 1 {
+                    info!(
+                        package = package_name,
+                        attempt = attempt,
+                        tool_count = caps.len(),
+                        root_cause = "container_not_ready",
+                        "Capability discovery succeeded on retry — \
+                         root cause was container initialisation timing"
+                    );
+                }
+                return Ok(caps);
+            }
+            Ok(caps) => {
+                last_result = caps;
+                if attempt < CAPABILITIES_RETRY_ATTEMPTS {
+                    warn!(
+                        package = package_name,
+                        attempt = attempt,
+                        endpoint = container_endpoint,
+                        root_cause = "empty_response",
+                        "Capability discovery returned empty — \
+                         container runtime may still be initialising, \
+                         retrying in {}s",
+                        CAPABILITIES_RETRY_DELAY.as_secs()
+                    );
+                    tokio::time::sleep(CAPABILITIES_RETRY_DELAY).await;
+                }
+            }
+            Err(e) => {
+                let cause = classify_discovery_error(&e);
+                let retryable = matches!(
+                    cause,
+                    DiscoveryFailureCause::ContainerNotReady
+                        | DiscoveryFailureCause::NetworkError
+                );
+
+                if attempt < CAPABILITIES_RETRY_ATTEMPTS && retryable {
+                    warn!(
+                        package = package_name,
+                        attempt = attempt,
+                        error = %e,
+                        root_cause = ?cause,
+                        endpoint = container_endpoint,
+                        "Capability discovery failed ({cause:?}), retrying in {}s",
+                        CAPABILITIES_RETRY_DELAY.as_secs()
+                    );
+                    tokio::time::sleep(CAPABILITIES_RETRY_DELAY).await;
+                } else {
+                    // Non-retryable cause or final attempt: log diagnosis and bail.
+                    warn!(
+                        package = package_name,
+                        attempt = attempt,
+                        error = %e,
+                        root_cause = ?cause,
+                        endpoint = container_endpoint,
+                        "Capability discovery failed permanently — \
+                         diagnosis: {cause:?}. {}",
+                        match cause {
+                            DiscoveryFailureCause::EndpointNotFound =>
+                                "The /capabilities endpoint was not found. \
+                                 Verify the container_endpoint URL is correct.",
+                            DiscoveryFailureCause::AnvilServerError =>
+                                "Anvil returned a server error. \
+                                 Check Anvil logs for details.",
+                            DiscoveryFailureCause::ContainerNotReady =>
+                                "Container did not become ready within the retry window.",
+                            DiscoveryFailureCause::NetworkError =>
+                                "Network error connecting to container. \
+                                 Verify container is reachable.",
+                        }
+                    );
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    // All retries exhausted with empty results.
+    warn!(
+        package = package_name,
+        attempts = CAPABILITIES_RETRY_ATTEMPTS,
+        endpoint = container_endpoint,
+        root_cause = "empty_response",
+        "All capability discovery attempts returned empty — \
+         diagnosis: container runtime may not expose any CLI tools, \
+         or all capabilities had introspection errors"
+    );
+    Ok(last_result)
+}
+
 /// Fetch raw capabilities from a running container's `/capabilities` endpoint.
 #[instrument(skip(client))]
 pub async fn discover_capabilities(
@@ -57,19 +232,39 @@ pub async fn discover_capabilities(
 ) -> Result<Vec<ToolCapability>> {
     let response: CapabilitiesResponse = client.capabilities(container_endpoint).await?;
 
+    let total = response.capabilities.len();
+
     // Filter out capabilities that had errors during introspection.
     let (valid, errored): (Vec<_>, Vec<_>) = response
         .capabilities
         .into_iter()
         .partition(|c| c.error.is_none());
 
-    for cap in &errored {
-        warn!(
-            tool = cap.tool,
-            error = cap.error.as_deref().unwrap_or("unknown"),
-            "Capability introspection failed, skipping tool"
-        );
+    if !errored.is_empty() {
+        for cap in &errored {
+            warn!(
+                tool = cap.tool,
+                error = cap.error.as_deref().unwrap_or("unknown"),
+                "Capability introspection failed, skipping tool"
+            );
+        }
+        if valid.is_empty() {
+            warn!(
+                total_capabilities = total,
+                errored_count = errored.len(),
+                "All {} capabilities had introspection errors — zero usable tools",
+                total
+            );
+        }
     }
+
+    debug!(
+        endpoint = container_endpoint,
+        total = total,
+        valid = valid.len(),
+        errored = errored.len(),
+        "Capabilities response received"
+    );
 
     Ok(valid)
 }
@@ -273,5 +468,63 @@ mod tests {
         assert_eq!(entry.parent_package_name, "jq");
         assert_eq!(entry.image_tag, "anvil-jq:latest");
         assert_eq!(entry.parameter_schema["type"], "object");
+    }
+
+    // ── Root-cause classification tests (REQ-02) ────────────────────
+
+    #[test]
+    fn classify_503_as_container_not_ready() {
+        let err = crate::error::WakandaError::AnvilError(
+            "Anvil returned 503: Service Unavailable".to_string(),
+        );
+        assert_eq!(
+            classify_discovery_error(&err),
+            DiscoveryFailureCause::ContainerNotReady
+        );
+    }
+
+    #[test]
+    fn classify_404_as_endpoint_not_found() {
+        let err = crate::error::WakandaError::AnvilError(
+            "Anvil returned 404: Not Found".to_string(),
+        );
+        assert_eq!(
+            classify_discovery_error(&err),
+            DiscoveryFailureCause::EndpointNotFound
+        );
+    }
+
+    #[test]
+    fn classify_500_as_anvil_server_error() {
+        let err = crate::error::WakandaError::AnvilError(
+            "Anvil returned 500: Internal Server Error".to_string(),
+        );
+        assert_eq!(
+            classify_discovery_error(&err),
+            DiscoveryFailureCause::AnvilServerError
+        );
+    }
+
+    #[test]
+    fn classify_connection_refused_as_network_error() {
+        let err = crate::error::WakandaError::AnvilError(
+            "Anvil request failed: connect error".to_string(),
+        );
+        assert_eq!(
+            classify_discovery_error(&err),
+            DiscoveryFailureCause::NetworkError
+        );
+    }
+
+    #[test]
+    fn classify_unknown_error_as_container_not_ready() {
+        let err = crate::error::WakandaError::AnvilError(
+            "something unexpected happened".to_string(),
+        );
+        assert_eq!(
+            classify_discovery_error(&err),
+            DiscoveryFailureCause::ContainerNotReady,
+            "unknown errors should default to container timing issues"
+        );
     }
 }

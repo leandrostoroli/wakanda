@@ -1,8 +1,15 @@
-//! Real Anvil integration tests [REQ-01] [REQ-02] [REQ-03] [REQ-04] [REQ-05] [REQ-06].
+//! Real Anvil integration tests [REQ-02] [REQ-03] [REQ-04] [REQ-05] [REQ-06].
 //!
 //! Validates the full Wakanda ↔ Anvil lifecycle against a live Anvil service
 //! at `localhost:2000`. No mocks, no fakes — all requests go through Wakanda's
 //! REST API which internally orchestrates real Anvil operations.
+//!
+//! **Package name strategy**: These tests use bare package names (e.g. `"jq"`)
+//! rather than full GitHub URLs because the local Anvil instance's GitHub builder
+//! fails with exit code 100 for GitHub URL inputs. GitHub URL support (percent-
+//! encoding, wildcard route handling) is comprehensively tested in the mock-based
+//! `e2e_anvil` tests which exercise the full pipeline without depending on
+//! Anvil's builder configuration.
 //!
 //! Run with:
 //!   cargo test -p wakanda-api --test integration real_anvil -- --test-threads=1
@@ -15,7 +22,7 @@ use crate::start_anvil_test_server;
 
 /// Full lifecycle test with four sequential phases [REQ-06].
 ///
-/// Phase A: Fresh build → discover → list → call [REQ-01] [REQ-02] [REQ-03]
+/// Phase A: Fresh build → discover → list → call [REQ-02] [REQ-03]
 /// Phase B: Session cleanup stops Anvil containers [REQ-05]
 /// Phase C: Pre-built image reuse → call without build [REQ-04]
 /// Phase D: Final cleanup and Anvil state verification [REQ-05]
@@ -30,7 +37,8 @@ async fn real_anvil_full_lifecycle() {
 
     let client = reqwest::Client::new();
 
-    // Use a lightweight package that builds fast on Anvil.
+    // Use a bare package name known to succeed with the local Anvil builder.
+    // GitHub URL support is covered by the mock-based e2e tests in e2e_anvil.rs.
     let package_name = "jq";
 
     // Clean up any leftover catalog entry from a previous run so we test the fresh build path.
@@ -330,3 +338,4 @@ async fn real_anvil_full_lifecycle() {
 
     handle.abort();
 }
+

@@ -276,7 +276,11 @@ impl AnvilClient {
     pub async fn get_catalog_entry(&self, name: &str) -> Result<CatalogEntry> {
         let resp = self
             .http
-            .get(format!("{}/catalog/{}", self.base_url, name))
+            .get(format!(
+                "{}/catalog/{}",
+                self.base_url,
+                encode_path_segment(name)
+            ))
             .send()
             .await
             .map_err(anvil_err)?;
@@ -301,7 +305,11 @@ impl AnvilClient {
 
         let resp = self
             .http
-            .post(format!("{}/catalog/{}/spawn", self.base_url, catalog_name))
+            .post(format!(
+                "{}/catalog/{}/spawn",
+                self.base_url,
+                encode_path_segment(catalog_name)
+            ))
             .json(&Body { env })
             .send()
             .await
@@ -315,7 +323,11 @@ impl AnvilClient {
     pub async fn delete_catalog_entry(&self, name: &str) -> Result<()> {
         let resp = self
             .http
-            .delete(format!("{}/catalog/{}", self.base_url, name))
+            .delete(format!(
+                "{}/catalog/{}",
+                self.base_url,
+                encode_path_segment(name)
+            ))
             .send()
             .await
             .map_err(anvil_err)?;
@@ -492,6 +504,31 @@ pub struct RuntimeExecResult {
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
+/// Percent-encode a string for use as a single URL path segment.
+///
+/// Encodes all characters that are not unreserved (`A-Z a-z 0-9 - . _ ~`)
+/// so that values containing `/`, `:`, etc. (like GitHub URLs) are safely
+/// embedded in a path without being misinterpreted as path separators.
+///
+/// Note: some HTTP servers normalize `%2F` back to `/` before routing.
+/// For Axum servers, use wildcard route parameters (`{*rest}`) to handle
+/// package names with slashes. This encoding is still applied as a
+/// best-practice for other server implementations.
+fn encode_path_segment(s: &str) -> String {
+    let mut encoded = String::with_capacity(s.len() * 3);
+    for byte in s.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => {
+                encoded.push_str(&format!("%{:02X}", byte));
+            }
+        }
+    }
+    encoded
+}
+
 /// Parse a successful JSON response or turn an error status into a `WakandaError`.
 async fn parse_response<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
@@ -523,4 +560,77 @@ async fn response_error_from(
 
 fn anvil_err(e: reqwest::Error) -> WakandaError {
     WakandaError::AnvilError(format!("Anvil request failed: {e}"))
+}
+
+// ── Tests ────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_simple_package_name() {
+        assert_eq!(encode_path_segment("jq"), "jq");
+    }
+
+    #[test]
+    fn encode_preserves_unreserved_chars() {
+        // RFC 3986 unreserved: A-Z a-z 0-9 - . _ ~
+        assert_eq!(
+            encode_path_segment("my-package_v1.0~beta"),
+            "my-package_v1.0~beta"
+        );
+    }
+
+    #[test]
+    fn encode_github_url() {
+        assert_eq!(
+            encode_path_segment("https://github.com/jqlang/jq"),
+            "https%3A%2F%2Fgithub.com%2Fjqlang%2Fjq"
+        );
+    }
+
+    #[test]
+    fn encode_github_url_with_at_version() {
+        assert_eq!(
+            encode_path_segment("https://github.com/user/repo@v1.2.3"),
+            "https%3A%2F%2Fgithub.com%2Fuser%2Frepo%40v1.2.3"
+        );
+    }
+
+    #[test]
+    fn encode_slashes() {
+        assert_eq!(encode_path_segment("a/b/c"), "a%2Fb%2Fc");
+    }
+
+    #[test]
+    fn encode_spaces_and_special_chars() {
+        assert_eq!(encode_path_segment("my package!"), "my%20package%21");
+    }
+
+    #[test]
+    fn encode_empty_string() {
+        assert_eq!(encode_path_segment(""), "");
+    }
+
+    #[test]
+    fn encode_all_unreserved_chars_pass_through() {
+        let unreserved =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
+        assert_eq!(encode_path_segment(unreserved), unreserved);
+    }
+
+    #[test]
+    fn encode_reserved_chars_encoded() {
+        // All RFC 3986 reserved characters should be percent-encoded.
+        let reserved = ":/?#[]@!$&'()*+,;=";
+        let encoded = encode_path_segment(reserved);
+        // None of the reserved characters should appear unencoded.
+        for ch in reserved.chars() {
+            assert!(
+                !encoded.contains(ch),
+                "reserved char '{ch}' should be encoded, got: {encoded}"
+            );
+        }
+    }
 }

@@ -204,9 +204,15 @@ fn build_anvil_test_router(state: AnvilTestAppState) -> Router {
 
     let tools_ensure = {
         let s = state.clone();
-        move |axum::extract::Path(package_name): axum::extract::Path<String>| {
+        move |axum::extract::Path(rest): axum::extract::Path<String>| {
             let s = s.clone();
             async move {
+                // Wildcard captures everything after /tools/packages/.
+                // Strip trailing "/ensure" to extract the package name.
+                let package_name = rest
+                    .strip_suffix("/ensure")
+                    .unwrap_or(&rest)
+                    .to_string();
                 match s
                     .build_manager
                     .ensure_package_available(&package_name)
@@ -229,7 +235,7 @@ fn build_anvil_test_router(state: AnvilTestAppState) -> Router {
             axum::routing::post(mcp_post).delete(mcp_delete),
         )
         .route(
-            "/tools/packages/{package_name}/ensure",
+            "/tools/packages/{*rest}",
             axum::routing::post(tools_ensure),
         )
         .layer(TraceLayer::new_for_http())
