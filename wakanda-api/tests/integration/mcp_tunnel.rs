@@ -59,7 +59,7 @@ async fn connect_ws(base_url: &str, sid: &str, server_name: &str) -> tokio_tungs
 /// message, and verify the response comes back through the tunnel.
 #[tokio::test]
 async fn mcp_tunnel_echo_roundtrip() {
-    let (base_url, _mgr, handle) = start_test_server().await;
+    let (base_url, _mgr, _clm, handle) = start_test_server().await;
     let sid = test_session_id("mcp-echo");
     let client = setup_mcp_session(&base_url, &sid).await;
     let server_name = "echo-server";
@@ -145,7 +145,7 @@ async fn mcp_tunnel_echo_roundtrip() {
 /// REQ-01: Exchange multiple JSON-RPC messages through the tunnel.
 #[tokio::test]
 async fn mcp_tunnel_multiple_messages() {
-    let (base_url, mgr, handle) = start_test_server().await;
+    let (base_url, mgr, _clm, handle) = start_test_server().await;
     let sid = test_session_id("mcp-multi");
     let _client = setup_mcp_session(&base_url, &sid).await;
     let server_name = "multi-server";
@@ -211,7 +211,7 @@ async fn mcp_tunnel_multiple_messages() {
 /// REQ-04: Verify that disconnecting the WebSocket updates session activity.
 #[tokio::test]
 async fn mcp_tunnel_disconnect_updates_activity() {
-    let (base_url, mgr, handle) = start_test_server().await;
+    let (base_url, mgr, _clm, handle) = start_test_server().await;
     let sid = test_session_id("mcp-disc");
     let _client = setup_mcp_session(&base_url, &sid).await;
     let server_name = "disc-server";
@@ -256,7 +256,7 @@ async fn mcp_tunnel_disconnect_updates_activity() {
 /// REQ-01: WebSocket to nonexistent session returns 404.
 #[tokio::test]
 async fn mcp_tunnel_nonexistent_session() {
-    let (base_url, _mgr, handle) = start_test_server().await;
+    let (base_url, _mgr, _clm, handle) = start_test_server().await;
 
     let ws_url = base_url.replace("http://", "ws://");
     let url = format!("{ws_url}/sessions/nonexistent-session/mcp/some-server/ws");
@@ -277,7 +277,7 @@ async fn mcp_tunnel_nonexistent_session() {
 /// End-to-end: create session -> start MCP -> connect WS -> exchange msgs -> disconnect -> verify timeout.
 #[tokio::test]
 async fn full_mcp_lifecycle_with_timeout() {
-    let (base_url, mgr, handle) = start_test_server().await;
+    let (base_url, mgr, _clm, handle) = start_test_server().await;
     let client = reqwest::Client::new();
     let sid = test_session_id("mcp-full");
     let server_name = "lifecycle-server";

@@ -67,7 +67,8 @@ futures-util = "0.3"
 # Byte buffers
 bytes = "1"
 
-# HTTP client (for Firecracker API over Unix socket)
+# HTTP client
+reqwest = { version = "0.12", features = ["json"] }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio", "http1"] }
 http-body-util = "0.1"

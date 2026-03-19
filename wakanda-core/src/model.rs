@@ -219,3 +219,32 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     pub config: Option<SandboxConfig>,
 }
+
+// ── Workspace sessions ───────────────────────────────────────────────
+
+/// A workspace session within a sandbox container.
+///
+/// Each workspace session gets a unique ID and a dedicated working directory
+/// under `/workspace/sessions/<id>/` inside the container. Sessions track
+/// activity timestamps and are automatically cleaned up when expired.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceSession {
+    /// Unique session identifier.
+    pub id: String,
+    /// The sandbox session this workspace session belongs to.
+    pub sandbox_session_id: String,
+    /// Working directory inside the container (`/workspace/sessions/<id>/`).
+    pub working_dir: String,
+    /// When the workspace session was created.
+    pub created_at: DateTime<Utc>,
+    /// When the workspace session was last active.
+    pub last_activity: DateTime<Utc>,
+    /// Timeout in seconds after which an inactive workspace session is cleaned up.
+    pub timeout_secs: u64,
+}
+
+/// Response for listing workspace sessions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceSessionList {
+    pub sessions: Vec<WorkspaceSession>,
+}

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Top-level server configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +166,46 @@ impl Default for FirecrackerConfig {
             kernel_boot_args: "console=ttyS0 reboot=k panic=1 pci=off".to_string(),
             use_jailer: false,
         }
+    }
+}
+
+/// Configuration for connecting to the Anvil service.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnvilConfig {
+    /// Base URL of the Anvil REST API (e.g. `http://localhost:4000`).
+    pub base_url: String,
+    /// HTTP request timeout in seconds.
+    pub request_timeout_secs: u64,
+}
+
+impl Default for AnvilConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "http://localhost:4000".to_string(),
+            request_timeout_secs: 30,
+        }
+    }
+}
+
+impl AnvilConfig {
+    /// Build from environment variables, falling back to defaults.
+    ///
+    /// - `ANVIL_URL` — base URL (default: `http://localhost:4000`)
+    /// - `ANVIL_TIMEOUT` — request timeout in seconds (default: `30`)
+    pub fn from_env() -> Self {
+        let defaults = Self::default();
+        Self {
+            base_url: env::var("ANVIL_URL").unwrap_or(defaults.base_url),
+            request_timeout_secs: env::var("ANVIL_TIMEOUT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(defaults.request_timeout_secs),
+        }
+    }
+
+    /// Get the request timeout as a [`Duration`].
+    pub fn request_timeout(&self) -> Duration {
+        Duration::from_secs(self.request_timeout_secs)
     }
 }
 

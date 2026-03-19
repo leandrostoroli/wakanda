@@ -11,7 +11,7 @@ use crate::{cleanup_session, start_test_server, test_session_id};
 /// REQ-01: Create a session and verify the sandbox container is running.
 #[tokio::test]
 async fn create_session_and_verify_running() {
-    let (base_url, _mgr, handle) = start_test_server().await;
+    let (base_url, _mgr, _clm, handle) = start_test_server().await;
     let client = reqwest::Client::new();
     let sid = test_session_id("lifecycle");
 
@@ -69,7 +69,7 @@ async fn create_session_and_verify_running() {
 /// REQ-02: Execute a command inside the sandbox and verify output.
 #[tokio::test]
 async fn exec_command_and_verify_output() {
-    let (base_url, _mgr, handle) = start_test_server().await;
+    let (base_url, _mgr, _clm, handle) = start_test_server().await;
     let client = reqwest::Client::new();
     let sid = test_session_id("exec");
 
@@ -151,7 +151,7 @@ async fn exec_command_and_verify_output() {
 /// REQ-03: Install a pip package and verify it's available.
 #[tokio::test]
 async fn install_package_and_verify() {
-    let (base_url, _mgr, handle) = start_test_server().await;
+    let (base_url, _mgr, _clm, handle) = start_test_server().await;
     let client = reqwest::Client::new();
     let sid = test_session_id("pkg");
 
@@ -208,7 +208,7 @@ async fn install_package_and_verify() {
 /// REQ-01: Destroy a session and verify the sandbox is removed.
 #[tokio::test]
 async fn destroy_session_removes_sandbox() {
-    let (base_url, _mgr, handle) = start_test_server().await;
+    let (base_url, _mgr, _clm, handle) = start_test_server().await;
     let client = reqwest::Client::new();
     let sid = test_session_id("destroy");
 
@@ -245,7 +245,7 @@ async fn destroy_session_removes_sandbox() {
 /// the reaper to fire, and verifies the session is destroyed.
 #[tokio::test]
 async fn inactivity_timeout_destroys_sandbox() {
-    let (base_url, mgr, handle) = start_test_server().await;
+    let (base_url, mgr, _clm, handle) = start_test_server().await;
     let client = reqwest::Client::new();
     let sid = test_session_id("timeout");
 
@@ -288,7 +288,7 @@ async fn inactivity_timeout_destroys_sandbox() {
 /// REQ-02: Execute a command with environment variables.
 #[tokio::test]
 async fn exec_with_env_vars() {
-    let (base_url, _mgr, handle) = start_test_server().await;
+    let (base_url, _mgr, _clm, handle) = start_test_server().await;
     let client = reqwest::Client::new();
     let sid = test_session_id("env");
 
@@ -328,7 +328,7 @@ async fn exec_with_env_vars() {
 /// REQ-01 + REQ-02: Full lifecycle - create, exec, verify, destroy.
 #[tokio::test]
 async fn full_session_lifecycle() {
-    let (base_url, _mgr, handle) = start_test_server().await;
+    let (base_url, _mgr, _clm, handle) = start_test_server().await;
     let client = reqwest::Client::new();
     let sid = test_session_id("full");
 

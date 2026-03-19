@@ -7,7 +7,7 @@ use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use wakanda_core::config::RuntimeBackend;
-use wakanda_core::{InactivityMonitor, SandboxRuntime, ServerConfig, SessionManager};
+use wakanda_core::{AnvilClient, AnvilConfig, BuildManager, ContainerLifecycleManager, InactivityMonitor, InMemoryToolCatalog, McpProxySessionManager, SandboxRuntime, ServerConfig, SessionManager, WorkspaceSessionManager};
 use wakanda_docker::DockerRuntime;
 use wakanda_firecracker::FirecrackerRuntime;
 
@@ -51,7 +51,7 @@ async fn main() -> Result<()> {
             Arc::new(FirecrackerRuntime::new(config.runtime.firecracker.clone()))
         }
     };
-    let session_manager = Arc::new(SessionManager::new(runtime));
+    let session_manager = Arc::new(SessionManager::new(runtime.clone()));
 
     // Start the inactivity monitor (checks every 30s, sessions have per-session TTLs).
     let mut inactivity_monitor = InactivityMonitor::new(
@@ -60,9 +60,40 @@ async fn main() -> Result<()> {
     );
     inactivity_monitor.start();
 
+    // Workspace session manager (tracks per-container workspace sessions).
+    let workspace_session_manager = Arc::new(WorkspaceSessionManager::new(session_manager.clone()));
+
+    // Container lifecycle manager (tracks spawned containers, idle timeout, fast respawn).
+    let container_lifecycle = Arc::new(ContainerLifecycleManager::new(runtime));
+    container_lifecycle
+        .start_idle_monitor(std::time::Duration::from_secs(30))
+        .await;
+
+    // Tool catalog (in-memory, shared across all handlers).
+    let tool_catalog = Arc::new(InMemoryToolCatalog::new());
+
+    // Anvil client (connects to the Anvil container-build service).
+    let anvil_config = AnvilConfig::from_env();
+    let anvil = Arc::new(AnvilClient::new(&anvil_config));
+
+    // MCP proxy session manager (per-session container tracking).
+    let mcp_sessions = Arc::new(McpProxySessionManager::new(anvil.clone(), tool_catalog.clone()));
+
+    // Build manager (coordinates Anvil builds and capability discovery).
+    let build_manager = Arc::new(BuildManager::new(
+        AnvilClient::new(&anvil_config),
+        tool_catalog.clone(),
+    ));
+
     // REST server
     let rest_state = AppState {
         session_manager: session_manager.clone(),
+        workspace_session_manager,
+        container_lifecycle,
+        tool_catalog,
+        anvil,
+        mcp_sessions,
+        build_manager,
     };
 
     let rest_app = axum::Router::new()

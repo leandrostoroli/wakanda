@@ -1,6 +1,11 @@
+mod builds;
+mod containers;
 mod exec;
 mod mcp;
+mod mcp_proxy;
 mod sessions;
+mod tools;
+mod workspace_sessions;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -12,9 +17,14 @@ use crate::state::AppState;
 /// Build the complete REST API router.
 pub fn router() -> Router<AppState> {
     Router::new()
+        .merge(builds::router())
         .merge(sessions::router())
         .merge(exec::router())
         .merge(mcp::router())
+        .merge(mcp_proxy::router())
+        .merge(workspace_sessions::router())
+        .merge(containers::router())
+        .merge(tools::router())
 }
 
 /// Standard error response body.

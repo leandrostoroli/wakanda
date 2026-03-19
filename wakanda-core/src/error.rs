@@ -32,6 +32,9 @@ pub enum WakandaError {
     #[error("runtime error: {0}")]
     Runtime(String),
 
+    #[error("anvil error: {0}")]
+    AnvilError(String),
+
     #[error("configuration error: {0}")]
     Config(String),
 

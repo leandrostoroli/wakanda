@@ -6,7 +6,11 @@
 //!
 //! Run with: `cargo test -p wakanda-api --test integration -- --test-threads=1`
 
+mod container_lifecycle;
+mod e2e_anvil;
+mod mcp_proxy;
 mod mcp_tunnel;
+mod real_anvil;
 mod session_lifecycle;
 
 use std::sync::Arc;
@@ -16,6 +20,11 @@ use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
+use wakanda_core::anvil::AnvilClient;
+use wakanda_core::build_manager::BuildManager;
+use wakanda_core::mcp_proxy::session::McpProxySessionManager;
+use wakanda_core::tool_catalog::InMemoryToolCatalog;
+use wakanda_core::ContainerLifecycleManager;
 use wakanda_core::SessionManager;
 use wakanda_docker::DockerRuntime;
 
@@ -23,6 +32,7 @@ use wakanda_docker::DockerRuntime;
 #[derive(Clone)]
 pub struct TestAppState {
     pub session_manager: Arc<SessionManager>,
+    pub container_lifecycle: Arc<ContainerLifecycleManager>,
 }
 
 /// Spin up the REST + WebSocket server on a random port and return the base URL.
@@ -30,12 +40,15 @@ pub struct TestAppState {
 /// The server runs in the background; the returned `JoinHandle` can be aborted
 /// to stop it. The `SessionManager` is also returned for direct access in tests
 /// that need it (e.g. verifying inactivity reaping).
-pub async fn start_test_server() -> (String, Arc<SessionManager>, tokio::task::JoinHandle<()>) {
+pub async fn start_test_server() -> (String, Arc<SessionManager>, Arc<ContainerLifecycleManager>, tokio::task::JoinHandle<()>) {
     let runtime = DockerRuntime::new().expect("Docker daemon must be running");
-    let session_manager = Arc::new(SessionManager::new(Arc::new(runtime)));
+    let runtime_arc: Arc<dyn wakanda_core::SandboxRuntime> = Arc::new(runtime);
+    let session_manager = Arc::new(SessionManager::new(runtime_arc.clone()));
+    let container_lifecycle = Arc::new(ContainerLifecycleManager::new(runtime_arc));
 
     let state = TestAppState {
         session_manager: session_manager.clone(),
+        container_lifecycle: container_lifecycle.clone(),
     };
 
     // Reuse the same router shape as production but with our test state.
@@ -51,7 +64,176 @@ pub async fn start_test_server() -> (String, Arc<SessionManager>, tokio::task::J
     });
 
     let base_url = format!("http://{addr}");
-    (base_url, session_manager, handle)
+    (base_url, session_manager, container_lifecycle, handle)
+}
+
+/// Application state for Anvil-aware integration tests.
+///
+/// Includes the full MCP proxy pipeline: build manager, tool catalog,
+/// MCP session manager, and a direct AnvilClient for verification queries.
+#[derive(Clone)]
+pub struct AnvilTestAppState {
+    pub session_manager: Arc<SessionManager>,
+    pub container_lifecycle: Arc<ContainerLifecycleManager>,
+    pub tool_catalog: Arc<InMemoryToolCatalog>,
+    pub anvil: Arc<AnvilClient>,
+    pub mcp_sessions: Arc<McpProxySessionManager>,
+    pub build_manager: Arc<BuildManager>,
+}
+
+/// Spin up a Wakanda REST server wired to a real Anvil at `localhost:2000`.
+///
+/// Returns:
+/// - `base_url`: the random-port URL for the Wakanda server
+/// - `anvil`: direct `AnvilClient` for verification queries against Anvil
+/// - `mcp_sessions`: the `McpProxySessionManager` for session-state checks
+/// - `tool_catalog`: the shared `InMemoryToolCatalog`
+/// - `handle`: the background task running the server
+///
+/// Checks Anvil health first and returns `None` if Anvil is unreachable.
+pub async fn start_anvil_test_server() -> Option<(
+    String,
+    Arc<AnvilClient>,
+    Arc<McpProxySessionManager>,
+    Arc<InMemoryToolCatalog>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let anvil = Arc::new(AnvilClient::from_url("http://localhost:2000"));
+
+    // Health check: skip gracefully if Anvil is unreachable.
+    match anvil.health().await {
+        Ok(true) => {}
+        _ => {
+            eprintln!("SKIP: Anvil not reachable at localhost:2000 — skipping real Anvil tests");
+            return None;
+        }
+    }
+
+    let tool_catalog = Arc::new(InMemoryToolCatalog::new());
+    let mcp_sessions = Arc::new(McpProxySessionManager::new(
+        anvil.clone(),
+        tool_catalog.clone(),
+    ));
+    let build_manager = Arc::new(BuildManager::new(
+        AnvilClient::from_url("http://localhost:2000"),
+        tool_catalog.clone(),
+    ));
+
+    let runtime = DockerRuntime::new().expect("Docker daemon must be running");
+    let runtime_arc: Arc<dyn wakanda_core::SandboxRuntime> = Arc::new(runtime);
+    let session_manager = Arc::new(SessionManager::new(runtime_arc.clone()));
+    let container_lifecycle = Arc::new(ContainerLifecycleManager::new(runtime_arc));
+
+    let state = AnvilTestAppState {
+        session_manager,
+        container_lifecycle,
+        tool_catalog: tool_catalog.clone(),
+        anvil: anvil.clone(),
+        mcp_sessions: mcp_sessions.clone(),
+        build_manager,
+    };
+
+    let app = build_anvil_test_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind to random port");
+    let addr = listener.local_addr().unwrap();
+
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let base_url = format!("http://{addr}");
+    Some((base_url, anvil, mcp_sessions, tool_catalog, handle))
+}
+
+/// Build a router with the Anvil-aware routes (MCP proxy, tools, builds).
+///
+/// Uses closure-based handlers because `AnvilTestAppState` is not the
+/// production `AppState` and therefore cannot share the production
+/// handler functions directly.
+fn build_anvil_test_router(state: AnvilTestAppState) -> Router {
+    let mcp_post = {
+        let s = state.clone();
+        move |axum::extract::Path(session_id): axum::extract::Path<String>,
+              axum::Json(body): axum::Json<serde_json::Value>| {
+            let s = s.clone();
+            async move {
+                let catalog: Arc<dyn wakanda_core::mcp_proxy::handler::ToolCatalog> =
+                    s.tool_catalog.clone();
+                let request: wakanda_core::mcp_proxy::types::McpRequest =
+                    match serde_json::from_value(body) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return axum::Json(
+                                serde_json::to_value(
+                                    wakanda_core::mcp_proxy::types::McpResponse::error(
+                                        wakanda_core::mcp_proxy::types::RequestId::Number(0),
+                                        wakanda_core::mcp_proxy::types::PARSE_ERROR,
+                                        format!("invalid request: {e}"),
+                                    ),
+                                )
+                                .unwrap(),
+                            );
+                        }
+                    };
+                let resp = wakanda_core::mcp_proxy::handle_request(
+                    &catalog,
+                    &s.mcp_sessions,
+                    &s.anvil,
+                    Some(&session_id),
+                    &request,
+                )
+                .await;
+                axum::Json(serde_json::to_value(resp).unwrap())
+            }
+        }
+    };
+
+    let mcp_delete = {
+        let s = state.clone();
+        move |axum::extract::Path(session_id): axum::extract::Path<String>| {
+            let s = s.clone();
+            async move {
+                s.mcp_sessions.cleanup_session(&session_id).await;
+                axum::http::StatusCode::NO_CONTENT
+            }
+        }
+    };
+
+    let tools_ensure = {
+        let s = state.clone();
+        move |axum::extract::Path(package_name): axum::extract::Path<String>| {
+            let s = s.clone();
+            async move {
+                match s
+                    .build_manager
+                    .ensure_package_available(&package_name)
+                    .await
+                {
+                    Ok(entry) => Ok(axum::Json(entry)),
+                    Err(e) => Err((
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        e.to_string(),
+                    )),
+                }
+            }
+        }
+    };
+
+    Router::new()
+        .route("/health", axum::routing::get(health))
+        .route(
+            "/mcp/{session_id}",
+            axum::routing::post(mcp_post).delete(mcp_delete),
+        )
+        .route(
+            "/tools/packages/{package_name}/ensure",
+            axum::routing::post(tools_ensure),
+        )
+        .layer(TraceLayer::new_for_http())
+        .layer(CorsLayer::permissive())
 }
 
 fn build_test_router(state: TestAppState) -> Router {
@@ -80,6 +262,27 @@ fn build_test_router(state: TestAppState) -> Router {
             axum::routing::post(install_packages_handler),
         );
 
+    // Container lifecycle routes
+    let containers = Router::new()
+        .route("/containers", axum::routing::get(list_containers_handler))
+        .route("/containers", axum::routing::post(spawn_container_handler))
+        .route(
+            "/containers/{instance_id}",
+            axum::routing::get(get_container_handler),
+        )
+        .route(
+            "/containers/{instance_id}/stop",
+            axum::routing::post(stop_container_handler),
+        )
+        .route(
+            "/containers/{instance_id}/restart",
+            axum::routing::post(restart_container_handler),
+        )
+        .route(
+            "/containers/{instance_id}/exec",
+            axum::routing::post(exec_container_handler),
+        );
+
     // MCP WebSocket route
     let ws = Router::new().route(
         "/sessions/{session_id}/mcp/{server_name}/ws",
@@ -90,6 +293,7 @@ fn build_test_router(state: TestAppState) -> Router {
         .route("/health", axum::routing::get(health))
         .merge(sessions)
         .merge(exec)
+        .merge(containers)
         .merge(ws)
         .layer(TraceLayer::new_for_http())
         .layer(CorsLayer::permissive())
@@ -256,6 +460,76 @@ async fn mcp_tunnel_handler(
 
         state.session_manager.touch(&session_id);
     })
+}
+
+// --- Container lifecycle handler wrappers ---
+
+#[derive(serde::Deserialize)]
+struct SpawnContainerRequest {
+    session_id: String,
+    #[serde(default)]
+    config: Option<wakanda_core::model::SandboxConfig>,
+}
+
+async fn list_containers_handler(
+    axum::extract::State(state): axum::extract::State<TestAppState>,
+) -> axum::Json<Vec<wakanda_core::ContainerInstance>> {
+    axum::Json(state.container_lifecycle.list())
+}
+
+async fn spawn_container_handler(
+    axum::extract::State(state): axum::extract::State<TestAppState>,
+    axum::Json(request): axum::Json<SpawnContainerRequest>,
+) -> Result<
+    (axum::http::StatusCode, axum::Json<wakanda_core::ContainerInstance>),
+    (axum::http::StatusCode, String),
+> {
+    let config = request.config.unwrap_or_default();
+    match state.container_lifecycle.spawn(&request.session_id, config).await {
+        Ok(instance) => Ok((axum::http::StatusCode::CREATED, axum::Json(instance))),
+        Err(e) => Err((axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+async fn get_container_handler(
+    axum::extract::State(state): axum::extract::State<TestAppState>,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+) -> Result<axum::Json<wakanda_core::ContainerInstance>, (axum::http::StatusCode, String)> {
+    match state.container_lifecycle.get(&instance_id) {
+        Ok(instance) => Ok(axum::Json(instance)),
+        Err(e) => Err((axum::http::StatusCode::NOT_FOUND, e.to_string())),
+    }
+}
+
+async fn stop_container_handler(
+    axum::extract::State(state): axum::extract::State<TestAppState>,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+) -> Result<axum::http::StatusCode, (axum::http::StatusCode, String)> {
+    match state.container_lifecycle.stop(&instance_id).await {
+        Ok(()) => Ok(axum::http::StatusCode::NO_CONTENT),
+        Err(e) => Err((axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+async fn restart_container_handler(
+    axum::extract::State(state): axum::extract::State<TestAppState>,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+) -> Result<axum::Json<wakanda_core::ContainerInstance>, (axum::http::StatusCode, String)> {
+    match state.container_lifecycle.restart(&instance_id).await {
+        Ok(instance) => Ok(axum::Json(instance)),
+        Err(e) => Err((axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+async fn exec_container_handler(
+    axum::extract::State(state): axum::extract::State<TestAppState>,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+    axum::Json(request): axum::Json<wakanda_core::model::ExecRequest>,
+) -> Result<axum::Json<wakanda_core::model::ExecResult>, (axum::http::StatusCode, String)> {
+    match state.container_lifecycle.exec(&instance_id, &request).await {
+        Ok(result) => Ok(axum::Json(result)),
+        Err(e) => Err((axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
 }
 
 /// Generate a unique session ID for test isolation.
